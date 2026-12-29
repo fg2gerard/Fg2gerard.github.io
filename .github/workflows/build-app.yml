@@ -1,0 +1,93 @@
+name: Build the Gillple app
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: { group: gillple-app, cancel-in-progress: true }
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the setup
+        env: { KEY: '${{ secrets.GILLPLE_KEY }}' }
+        run: |
+          OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr A-Z a-z)
+          NAME=$(echo "${GITHUB_REPOSITORY#*/}" | tr A-Z a-z)
+          if [ "$NAME" != "$OWNER.github.io" ]; then echo "::error::This repository has to be named $OWNER.github.io - change it in Settings, then run this again."; exit 1; fi
+          if [ -z "$KEY" ]; then echo "::error::The GILLPLE_KEY secret is missing. Add it in Settings > Secrets and variables > Actions, then run this again."; exit 1; fi
+          echo "HOST=$OWNER.github.io" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Get Meta's app maker
+        run: |
+          npm install --global @meta-quest/bubblewrap-cli@1.24.1
+          [ -e "$ANDROID_HOME/bin" ] || ln -s "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/bin"
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$SDK" --licenses > /dev/null || true
+          (yes || true) | "$SDK" --install "build-tools;34.0.0" "build-tools;35.0.0" "platforms;android-32" > /dev/null || true
+          ls "$ANDROID_HOME/build-tools/34.0.0/zipalign"
+          mkdir -p ~/.bubblewrap
+          printf '{"jdkPath":"%s","androidSdkPath":"%s"}' "$JAVA_HOME" "$ANDROID_HOME" > ~/.bubblewrap/config.json
+      - name: Build the app
+        env: { KEY: '${{ secrets.GILLPLE_KEY }}' }
+        run: |
+          KEY=$(printf %s "$KEY" | tr -d '[:space:]')
+          PASS="${KEY%%:*}"; echo "::add-mask::$PASS"
+          printf %s "${KEY#*:}" | base64 -d > "$RUNNER_TEMP/gillple.p12" || true
+          export BUBBLEWRAP_KEYSTORE_PASSWORD="$PASS" BUBBLEWRAP_KEY_PASSWORD="$PASS" STAMP="$GITHUB_RUN_NUMBER"
+          keytool -list -v -keystore "$RUNNER_TEMP/gillple.p12" -storepass "$PASS" -alias gillple 2>/dev/null | grep -o 'SHA256: .*' | cut -d' ' -f2 > "$RUNNER_TEMP/print"
+          [ -s "$RUNNER_TEMP/print" ] || { echo "::error::The GILLPLE_KEY secret is not complete. Copy all of the text and save it again."; exit 1; }
+          grep -qF "$(cat "$RUNNER_TEMP/print")" .well-known/assetlinks.json
+          python3 -m http.server 8123 --bind 127.0.0.1 > /dev/null 2>&1 &
+          SERVER=$!; sleep 1
+          make_app() {
+            rm -rf "$RUNNER_TEMP/app"; mkdir "$RUNNER_TEMP/app"; cd "$RUNNER_TEMP/app"
+            VOICE="$1" python3 - <<'PY'
+          import json, os
+          host = os.environ['HOST']; voice = os.environ['VOICE'] == 'yes'; n = int(os.environ['STAMP']); dark = '#070B14'
+          json.dump({
+              'packageId': 'com.fg2gerard.gillple', 'applicationId': '0', 'host': host, 'name': 'Gillple', 'launcherName': 'Gillple',
+              'display': 'standalone', 'themeColor': dark, 'themeColorDark': dark, 'navigationColor': dark, 'navigationColorDark': dark,
+              'navigationDividerColor': dark, 'navigationDividerColorDark': dark, 'backgroundColor': dark,
+              'enableNotifications': voice, 'enableMicrophone': voice, 'enableXRScene': False,
+              'startUrl': '/?app=quest', 'iconUrl': 'http://127.0.0.1:8123/icon-512.png', 'splashScreenFadeOutDuration': 300,
+              'signingKey': {'path': os.environ['RUNNER_TEMP'] + '/gillple.p12', 'alias': 'gillple'},
+              'appVersion': '2.%d' % n, 'appVersionCode': 1000 + n, 'shortcuts': [], 'generatorApp': 'bubblewrap-cli',
+              'webManifestUrl': 'https://%s/manifest.webmanifest' % host, 'fullScopeUrl': 'https://%s/' % host, 'fallbackType': 'customtabs',
+              'features': {'horizonPlatformSDK': {'enabled': True}} if voice else {}, 'alphaDependencies': {'enabled': False},
+              'enableSiteSettingsShortcut': voice, 'isChromeOSOnly': False, 'isMetaQuest': True, 'horizonOSAppMode': 'immersive',
+              'minSdkVersion': 29, 'orientation': 'landscape', 'fingerprints': [], 'additionalTrustedOrigins': [], 'retainedBundles': []
+          }, open('twa-manifest.json', 'w'), indent=2)
+          PY
+            bubblewrap update --skipVersionUpgrade < /dev/null &&
+            sed -i 's/jcenter()/mavenCentral()/g' build.gradle &&
+            bubblewrap build --skipPwaValidation --signingKeyPath "$RUNNER_TEMP/gillple.p12" --signingKeyAlias gillple < /dev/null
+            [ -f app-release-signed.apk ]
+          }
+          ( make_app yes ) || { echo "::warning::Building again without the microphone part."; ( make_app no ); }
+          kill $SERVER; rm -f "$RUNNER_TEMP/gillple.p12"
+          cp "$RUNNER_TEMP/app/app-release-signed.apk" Gillple.apk
+      - name: Check that it starts in VR
+        run: |
+          B="$ANDROID_HOME/build-tools/34.0.0"
+          "$B/apksigner" verify --print-certs Gillple.apk
+          "$B/aapt2" dump xmltree --file AndroidManifest.xml Gillple.apk > tree.txt
+          grep -q 'com.oculus.intent.category.VR' tree.txt && grep -q 'horizonos.pwa.APP_MODE' tree.txt
+      - name: Put it on the Releases page
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          gh release create "app-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" Gillple.apk --title "Gillple for Meta Quest" --notes "Starts right in the game, in VR. Install it on the Quest with SideQuest." --latest
+      - name: Check that the website is ready
+        run: |
+          for i in $(seq 40); do
+            if curl -fsS "https://$HOST/.well-known/assetlinks.json" | grep -q com.fg2gerard.gillple; then echo "The website is ready."; exit 0; fi
+            sleep 15
+          done
+          echo "::error::The app was built, but https://$HOST is not online yet. Open Settings > Pages and pick Deploy from a branch, main, / (root)."; exit 1
+ 
