@@ -1,0 +1,29 @@
+name: Use newest game file
+on:
+  push:
+    paths: ['index*.html', '.github/workflows/update-game.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Copy the newest upload to index.html
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          new=$(for f in index*.html; do echo "$(git log -1 --format=%ct -- "$f") $f"; done | sort -V | tail -1 | cut -d' ' -f2-)
+          echo "Newest: $new"
+          if [ "$new" = index.html ] || cmp -s "$new" index.html; then exit 0; fi
+          cp "$new" index.html
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add index.html
+          git commit -m "Use $new as the game"
+          git push
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds"
