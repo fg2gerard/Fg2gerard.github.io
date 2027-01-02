@@ -99,7 +99,7 @@ jobs:
               'packageId': 'com.fg2gerard.hollowcrown', 'applicationId': '0', 'host': host, 'name': 'Hollow Crown', 'launcherName': 'Hollow Crown',
               'display': 'standalone', 'themeColor': dark, 'themeColorDark': dark, 'navigationColor': dark, 'navigationColorDark': dark,
               'navigationDividerColor': dark, 'navigationDividerColorDark': dark, 'backgroundColor': dark,
-              'enableNotifications': False, 'enableMicrophone': False, 'enableXRScene': False,
+              'enableNotifications': False, 'enableMicrophone': True, 'enableXRScene': False,
               'startUrl': '/hollowcrown.html?app=quest', 'iconUrl': 'http://127.0.0.1:8123/hollowcrown-icon.png', 'splashScreenFadeOutDuration': 300,
               'signingKey': {'path': os.environ['RUNNER_TEMP'] + '/app.p12', 'alias': 'gillple'},
               'appVersion': '1.%d' % n, 'appVersionCode': 1000 + n, 'shortcuts': [], 'generatorApp': 'bubblewrap-cli',
@@ -119,6 +119,7 @@ jobs:
           B="$ANDROID_HOME/build-tools/34.0.0"
           "$B/apksigner" verify --print-certs HollowCrown.apk
           "$B/aapt2" dump xmltree --file AndroidManifest.xml HollowCrown.apk > tree.txt
+          grep -q 'android.permission.RECORD_AUDIO' tree.txt || { echo "::error::The app was built without the microphone."; exit 1; }
           grep -q 'com.oculus.intent.category.VR' tree.txt && grep -q 'horizonos.pwa.APP_MODE' tree.txt
       - name: Put it on the Releases page
         env: { GH_TOKEN: '${{ github.token }}' }
